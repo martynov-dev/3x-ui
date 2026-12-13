@@ -18,7 +18,10 @@ vi.mock('@/api/queries/useInboundOptions', () => ({
 }));
 
 vi.mock('@/api/queries/useClientOptions', () => ({
-  useClientOptions: () => ({ data: ['tester'], isError: false }),
+  useClientOptions: (search: string | null) => ({
+    data: search === 'outside-first-page' ? ['outside-first-page'] : ['tester'],
+    isError: false,
+  }),
 }));
 
 function renderModal(balancer: SubBalancer | null, onConfirm = vi.fn()) {
@@ -102,6 +105,21 @@ function weightInputs(): HTMLInputElement[] {
 }
 
 describe('SubBalancerFormModal', () => {
+  it('searches for clients beyond the initial suggestions', async () => {
+    renderModal(null);
+    const selects = document.querySelectorAll('.ant-select-multiple');
+    const select = selects[selects.length - 1];
+    const input = select.querySelector('input');
+    if (!input) throw new Error('Client search input missing');
+    fireEvent.mouseDown(select);
+    fireEvent.change(input, { target: { value: 'outside-first-page' } });
+    await waitFor(() =>
+      expect(
+        document.querySelector('.ant-select-item-option[title="outside-first-page"]'),
+      ).not.toBeNull(),
+    );
+  });
+
   it('defaults new profiles to selected clients and refuses an empty audience', async () => {
     const { onConfirm } = renderModal(null);
     fireEvent.change(remarkInput(), { target: { value: 'private' } });

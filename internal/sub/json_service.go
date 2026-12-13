@@ -19,6 +19,7 @@ import (
 	"github.com/mhsanaei/3x-ui/v3/internal/util/maskcompat"
 	"github.com/mhsanaei/3x-ui/v3/internal/util/random"
 	wgutil "github.com/mhsanaei/3x-ui/v3/internal/util/wireguard"
+	"github.com/mhsanaei/3x-ui/v3/internal/web/service"
 )
 
 //go:embed default.json
@@ -116,13 +117,14 @@ func (s *SubJsonService) bakedTemplate() map[string]any {
 
 // GetJson generates a JSON subscription configuration for the given subscription ID and host.
 func (s *SubJsonService) GetJson(subId string, host string, alwaysReturnArray bool, wireguardDevice ...string) (string, string, error) {
-	return s.getJson(subId, host, alwaysReturnArray, false, wireguardDevice...)
+	return s.getJSON(subId, host, alwaysReturnArray, nil, false, wireguardDevice...)
 }
 
 // automaticOnly negotiates JSON only when an eligible balancer was built.
 // Explicit JSON URLs keep their existing behavior through GetJson.
-func (s *SubJsonService) getJson(subId string, host string, alwaysReturnArray, automaticOnly bool, wireguardDevice ...string) (string, string, error) {
+func (s *SubJsonService) getJSON(subId, host string, alwaysReturnArray bool, observation *subscriptionFetchObservation, automaticOnly bool, wireguardDevice ...string) (string, string, error) {
 	subReq := s.SubService.ForRequest(host)
+	subReq.fetchObservation = observation
 	if len(wireguardDevice) > 0 {
 		subReq.wireguardDevice = wireguardDevice[0]
 	}
@@ -795,7 +797,18 @@ func (s *SubJsonService) buildBalancerConfig(balancer *model.SubBalancer, entrie
 
 func (s *SubJsonService) getConfig(subReq *SubService, inbound *model.Inbound, client model.Client, host string) []json_util.RawMessage {
 	var newJsonArray []json_util.RawMessage
+	ssState := service.ShadowsocksRealityInvalid
+	if inbound.Protocol == model.Shadowsocks {
+		state, err := service.ClassifyShadowsocksReality(inbound)
+		if err != nil || (state != service.ShadowsocksRealityOrdinary && state != service.ShadowsocksRealityProtected) {
+			return nil
+		}
+		ssState = state
+	}
 	stream := s.streamData(inbound.StreamSettings, subKey(client))
+	if inbound.Protocol == model.Shadowsocks && ssState == service.ShadowsocksRealityOrdinary {
+		dropInactiveShadowsocksReality(stream)
+	}
 
 	// When externalProxy is empty the JSON config falls back to a
 	// synthetic one whose `dest` is the host the client connects to.
@@ -832,10 +845,15 @@ func (s *SubJsonService) getConfig(subReq *SubService, inbound *model.Inbound, c
 
 	delete(stream, "externalProxy")
 	network, _ := stream["network"].(string)
+	originalSecurity, _ := stream["security"].(string)
 
 	for _, ep := range externalProxies {
 		extPrxy, ok := ep.(map[string]any)
 		if !ok {
+			continue
+		}
+		forceTls, _ := extPrxy["forceTls"].(string)
+		if inbound.Protocol == model.Shadowsocks && originalSecurity == "reality" && (forceTls == "none" || forceTls == "tls") {
 			continue
 		}
 		// Expand the host's {{VAR}} remark template for this client (no-op for
@@ -846,7 +864,6 @@ func (s *SubJsonService) getConfig(subReq *SubService, inbound *model.Inbound, c
 			inbound.Port = int(port)
 		}
 		newStream := cloneStreamForExternalProxy(stream)
-		forceTls, _ := extPrxy["forceTls"].(string)
 		switch forceTls {
 		case "tls":
 			if newStream["security"] != "tls" {
@@ -926,6 +943,16 @@ func (s *SubJsonService) getConfig(subReq *SubService, inbound *model.Inbound, c
 	}
 
 	return newJsonArray
+}
+
+// dropInactiveShadowsocksReality keeps server-only REALITY blocks out of an
+// ordinary SS client stream; protected rows keep their sanitized projection.
+func dropInactiveShadowsocksReality(stream map[string]any) {
+	for key := range stream {
+		if strings.EqualFold(key, "realitySettings") {
+			delete(stream, key)
+		}
+	}
 }
 
 func (s *SubJsonService) streamData(stream string, clientKey string) map[string]any {

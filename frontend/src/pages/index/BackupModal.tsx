@@ -4,6 +4,7 @@ import { Alert, Button, Checkbox, Modal } from 'antd';
 import { Link } from 'react-router';
 import { DownloadOutlined, UploadOutlined } from '@ant-design/icons';
 
+import { endPanelSession } from '@/api/inboundInvalidation';
 import { HttpUtil, PromiseUtil } from '@/utils';
 import './BackupModal.css';
 
@@ -60,6 +61,7 @@ export default function BackupModal({
         return;
       }
 
+      endPanelSession();
       // importDB schedules the panel restart server-side; wait it out, then reload.
       onBusy({ busy: true, tip: `${t('pages.settings.restartPanel')}…` });
       await PromiseUtil.waitForPanel(window.location.href);

@@ -230,6 +230,15 @@ English · فارسی · العربية · 中文（简体） · 中文（繁體
 
 Contributions are welcome. Please read the [Contributing Guide](/CONTRIBUTING.md) before opening an issue or pull request.
 
+### A Special Thanks to
+
+- [alireza0](https://github.com/alireza0/)
+
+### Acknowledgment
+
+- [Iran v2ray rules](https://github.com/FDeghy/Iran-v2ray-rules) (License: **GPL-3.0**): _Enhanced v2ray/xray and v2ray/xray-clients routing rules with built-in Iranian domains and a focus on security and adblocking._
+- [Russia v2ray rules](https://github.com/runetfreedom/russia-v2ray-rules-dat) (License: **GPL-3.0**): _This repository contains automatically updated V2Ray routing rules based on data on blocked domains and addresses in Russia._
+
 ### Community Tools
 
 Tools and integrations built by the community around 3x-ui.

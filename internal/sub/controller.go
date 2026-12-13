@@ -57,6 +57,7 @@ type cachedSubTemplate struct {
 
 // SUBController handles HTTP requests for subscription links and JSON configurations.
 type SUBController struct {
+	fetchCursors        subscriptionFetchCursors
 	subTitle            string
 	subSupportUrl       string
 	subProfileMode      string
@@ -518,39 +519,46 @@ func dedupeEmails(emails []string) []string {
 // subs handles HTTP requests for subscription links, returning either HTML page or base64-encoded subscription data.
 func (a *SUBController) subs(c *gin.Context) {
 	userAgent := c.GetHeader("User-Agent")
+	requestedFormat := c.Query("format")
+	loon := strings.EqualFold(requestedFormat, "loon") ||
+		requestedFormat == "" && strings.HasPrefix(strings.ToLower(userAgent), "loon/")
+	c.Writer.Header().Add("Vary", "User-Agent")
 	if a.maybeServeSubInfo(c) {
 		logSubscriptionRoute(userAgent, "info")
 		return
 	}
-	if a.maybeServeSubPage(c, subPageFormatRaw) {
+	if !loon && a.maybeServeSubPage(c, subPageFormatRaw) {
 		logSubscriptionRoute(userAgent, "html")
 		return
 	}
 	format := hwidLinks
-	if shouldAutoServeClash(a.subClashAutoDetect, a.clashEnabled, false, userAgent, a.clashUserAgent) {
+	if !loon && shouldAutoServeClash(a.subClashAutoDetect, a.clashEnabled, false, userAgent, a.clashUserAgent) {
 		format = hwidClash
-	} else if shouldAutoServeJson(a.jsonAutoDetect, a.jsonEnabled, false, userAgent, a.jsonUserAgent) {
+	} else if !loon && shouldAutoServeJson(a.jsonAutoDetect, a.jsonEnabled, false, userAgent, a.jsonUserAgent) {
 		format = hwidJSONArray
 	}
 	if !a.enforceHwid(c, format) {
 		return
 	}
 	if format == hwidClash && a.serveClashBody(c, false, false) {
-		a.recordSubscriptionFetch(c)
 		logSubscriptionRoute(userAgent, "clash")
 		return
 	}
 	// Global auto-detection preserves its legacy scope. Otherwise negotiate
 	// JSON only if an opted-in balancer is actually generated for this identity.
-	if shouldAutoServeJson(true, a.jsonEnabled, false, userAgent, a.jsonUserAgent) && a.serveJsonBodyForRequest(c, true, "application/json; charset=utf-8", false, !a.jsonAutoDetect) {
-		a.recordSubscriptionFetch(c)
+	if !loon && shouldAutoServeJson(true, a.jsonEnabled, false, userAgent, a.jsonUserAgent) && a.serveJsonBodyForRequest(c, true, "application/json; charset=utf-8", false, !a.jsonAutoDetect) {
 		logSubscriptionRoute(userAgent, "json")
 		return
 	}
-	logSubscriptionRoute(userAgent, "raw")
+	if loon {
+		logSubscriptionRoute(userAgent, "loon")
+	} else {
+		logSubscriptionRoute(userAgent, "raw")
+	}
 	subId := c.Param("subid")
 	scheme, host, hostWithPort, _ := a.subService.ResolveRequest(c)
 	subReq := a.subService.ForRequest(host)
+	subReq.fetchObservation = a.fetchCursors.observe(subId)
 	subReq.wireguardDevice = c.Query("wgDevice")
 	subReq.subscriptionBody = true
 	subReq.omitServerDescription = !IsHappClient(userAgent) && !IsIncyClient(userAgent)
@@ -560,9 +568,13 @@ func (a *SUBController) subs(c *gin.Context) {
 		writeSubError(c, err)
 	} else {
 		var result strings.Builder
-		for _, sub := range subs {
-			result.WriteString(sub)
-			result.WriteString("\n")
+		if loon {
+			result.WriteString(loonSubscription(subs))
+		} else {
+			for _, sub := range subs {
+				result.WriteString(sub)
+				result.WriteByte('\n')
+			}
 		}
 
 		// Add headers
@@ -571,7 +583,7 @@ func (a *SUBController) subs(c *gin.Context) {
 		a.ApplyCommonHeaders(c, header, a.updateInterval, metadata.Title, metadata.SupportURL, metadata.ProfileURL, metadata.Announce, a.subEnableRouting, a.subRoutingRules, a.subHideSettings)
 
 		// Incy's profile rides the raw body; other clients must not see that line (#6062).
-		if IsIncyClient(userAgent) && a.subIncyEnableRouting && a.subIncyRoutingRules != "" {
+		if !loon && IsIncyClient(userAgent) && a.subIncyEnableRouting && a.subIncyRoutingRules != "" {
 			incyRules, _, err := resolveIncyRoutingSource(a.subIncyRoutingRules)
 			if err == nil && strings.TrimSpace(incyRules) != "" {
 				result.WriteString(incyRules)
@@ -587,16 +599,17 @@ func (a *SUBController) subs(c *gin.Context) {
 		} else {
 			c.String(200, result.String())
 		}
-		a.recordSubscriptionFetch(c)
+		a.recordSubscriptionFetch(c, subReq.fetchObservation)
 	}
 }
 
-func (a *SUBController) recordSubscriptionFetch(c *gin.Context) {
-	if c.Request == nil || c.Request.Method != http.MethodGet || c.Writer.Status() != http.StatusOK {
+func (a *SUBController) recordSubscriptionFetch(c *gin.Context, observation *subscriptionFetchObservation) {
+	if c.Request == nil || observation == nil || c.Request.Method != http.MethodGet || c.Writer.Status() != http.StatusOK {
 		return
 	}
-	if err := a.subService.RecordSubscriptionFetch(c.Param("subid")); err != nil {
-		logger.Warning("Failed to record subscription fetch:", err)
+	last := service.QueueSubscriptionFetch(c.Request.Context(), observation.generation, observation.identities, time.Now().UnixMilli(), observation.omitted)
+	if observation.omitted > 0 && last > 0 {
+		a.fetchCursors.advance(observation, last)
 	}
 }
 
@@ -878,7 +891,6 @@ func (a *SUBController) subJsons(c *gin.Context) {
 		if !a.serveJsonBody(c, a.jsonAlwaysArray, "application/json; charset=utf-8", true) {
 			writeSubError(c, nil)
 		}
-		a.recordSubscriptionFetch(c)
 		return
 	}
 	if a.maybeServeSubPage(c, subPageFormatJSON) {
@@ -894,7 +906,6 @@ func (a *SUBController) serveJson(c *gin.Context, alwaysReturnArray bool, conten
 	if !a.serveJsonBody(c, alwaysReturnArray, contentType, false) {
 		writeSubError(c, nil)
 	}
-	a.recordSubscriptionFetch(c)
 }
 
 func (a *SUBController) serveJsonBody(c *gin.Context, alwaysReturnArray bool, contentType string, rawDownload bool) bool {
@@ -912,7 +923,8 @@ func (a *SUBController) serveJsonBodyForRequest(c *gin.Context, alwaysReturnArra
 	} else if IsHappClient(userAgent) && a.happJsonService != nil {
 		jsonService = a.happJsonService
 	}
-	jsonSub, header, err := jsonService.getJson(subId, host, alwaysReturnArray, automaticOnly, c.Query("wgDevice"))
+	observation := a.fetchCursors.observe(subId)
+	jsonSub, header, err := jsonService.getJSON(subId, host, alwaysReturnArray, observation, automaticOnly, c.Query("wgDevice"))
 	if err != nil {
 		writeSubError(c, err)
 		return true
@@ -938,6 +950,7 @@ func (a *SUBController) serveJsonBodyForRequest(c *gin.Context, alwaysReturnArra
 	}
 
 	c.Data(200, contentType, []byte(jsonSub))
+	a.recordSubscriptionFetch(c, observation)
 	return true
 }
 
@@ -957,7 +970,6 @@ func (a *SUBController) subClash(c *gin.Context, legacy bool) {
 		if !a.serveClashBody(c, true, legacy) {
 			writeSubError(c, nil)
 		}
-		a.recordSubscriptionFetch(c)
 		return
 	}
 	if a.maybeServeSubPage(c, subPageFormatClash) {
@@ -969,21 +981,15 @@ func (a *SUBController) subClash(c *gin.Context, legacy bool) {
 	if !a.serveClashBody(c, false, legacy) {
 		writeSubError(c, nil)
 	}
-	a.recordSubscriptionFetch(c)
 }
 
 func (a *SUBController) serveClashBody(c *gin.Context, rawDownload bool, legacy bool) bool {
 	subId := c.Param("subid")
 	scheme, host, hostWithPort, _ := a.subService.ResolveRequest(c)
-	var clashSub, header string
-	var err error
+	observation := a.fetchCursors.observe(subId)
 	clashService := *a.subClashService
 	clashService.SubService = a.subClashService.SubService.ForWireguardDevice(c.Query("wgDevice"))
-	if legacy {
-		clashSub, header, err = clashService.GetClashLegacy(subId, host)
-	} else {
-		clashSub, header, err = clashService.GetClash(subId, host)
-	}
+	clashSub, header, err := clashService.getClash(subId, host, legacy, observation)
 	if err != nil {
 		if errors.Is(err, errNoLegacyClashProxies) {
 			c.String(http.StatusUnprocessableEntity, err.Error())
@@ -1010,6 +1016,7 @@ func (a *SUBController) serveClashBody(c *gin.Context, rawDownload bool, legacy 
 		c.Writer.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename*=UTF-8''%s`, url.PathEscape(metadata.Title)))
 	}
 	c.Data(200, "application/yaml; charset=utf-8", []byte(clashSub))
+	a.recordSubscriptionFetch(c, observation)
 	return true
 }
 

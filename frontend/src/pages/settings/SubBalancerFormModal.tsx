@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Form, Input, InputNumber, Modal, Select, Switch, message } from 'antd';
 import { Controller, FormProvider, useForm, useWatch } from 'react-hook-form';
@@ -70,6 +70,7 @@ export default function SubBalancerFormModal({
   const { t } = useTranslation();
   const uid = useId();
   const [messageApi, messageContextHolder] = message.useMessage();
+  const [clientSearch, setClientSearch] = useState('');
   const methods = useForm<SubBalancerFormValues>({ defaultValues: initialState(balancer) });
   const isEdit = balancer != null;
 
@@ -80,7 +81,15 @@ export default function SubBalancerFormModal({
   const inboundIds = useWatch({ control: methods.control, name: 'inboundIds' });
   const strategy = useWatch({ control: methods.control, name: 'strategy' });
   const audience = useWatch({ control: methods.control, name: 'audience' });
-  const { data: clientEmails = [], isError: clientsError } = useClientOptions(open);
+  const selectedClients = useWatch({ control: methods.control, name: 'clientEmails' });
+  const {
+    data: clientEmails,
+    isFetching: clientsLoading,
+    isError: clientsError,
+  } = useClientOptions(open && audience === 'selected' ? clientSearch.trim() : null);
+  const clientOptions = [...new Set([...(clientEmails ?? []), ...(selectedClients ?? [])])].map(
+    (email) => ({ value: email, label: email }),
+  );
   // Weights only make sense for leastLoad; the fields hide but keep their
   // values so an accidental toggle away and back loses nothing until submit.
   const showWeights = strategy === 'leastLoad';
@@ -152,6 +161,7 @@ export default function SubBalancerFormModal({
       width="640px"
       onOk={methods.handleSubmit(onFinish)}
       onCancel={onClose}
+      afterClose={() => setClientSearch('')}
     >
       {messageContextHolder}
       <FormProvider {...methods}>
@@ -253,9 +263,14 @@ export default function SubBalancerFormModal({
               <Select
                 mode="multiple"
                 tagRender={selectTagRender}
-                showSearch={{ optionFilterProp: 'label' }}
+                showSearch={{
+                  searchValue: clientSearch,
+                  onSearch: setClientSearch,
+                  filterOption: false,
+                }}
+                loading={clientsLoading}
                 status={clientsError ? 'error' : undefined}
-                options={clientEmails.map((email) => ({ value: email, label: email }))}
+                options={clientOptions}
               />
             </FormField>
           )}
